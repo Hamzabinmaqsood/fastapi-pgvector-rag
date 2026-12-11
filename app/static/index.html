@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise Knowledge Base RAG Assistant</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col">
+  <header class="border-b border-slate-800 px-6 py-4 flex items-center justify-between">
+    <div>
+      <h1 class="text-lg font-semibold text-white">Knowledge Base AI Assistant</h1>
+      <p class="text-xs text-slate-400">FastAPI + PostgreSQL (pgvector) + Gemini Grounded RAG</p>
+    </div>
+    <span class="text-xs px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
+      Vector Index Online
+    </span>
+  </header>
+
+  <main class="flex-1 max-w-6xl w-full mx-auto grid grid-cols-1 md:grid-cols-3 gap-6 p-6">
+    <!-- Left Panel: Document Ingestion -->
+    <section class="bg-slate-900/70 border border-slate-800 rounded-xl p-5 flex flex-col gap-4">
+      <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300">1. Knowledge Sources</h2>
+      <form id="uploadForm" class="flex flex-col gap-3">
+        <input id="fileInput" type="file" accept=".pdf,.md,.txt"
+          class="text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-600 file:text-white hover:file:bg-indigo-500 cursor-pointer" required />
+        <button type="submit" id="uploadBtn"
+          class="w-full py-2 px-4 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium transition">
+          Ingest & Vectorize
+        </button>
+      </form>
+      <p id="uploadStatus" class="text-xs text-slate-400 min-h-[1rem]"></p>
+
+      <div class="border-t border-slate-800 pt-3 flex-1 overflow-y-auto">
+        <h3 class="text-xs font-medium text-slate-400 mb-2">Indexed Documents</h3>
+        <ul id="docList" class="space-y-2 text-xs"></ul>
+      </div>
+    </section>
+
+    <!-- Right Panel: Grounded Chat -->
+    <section class="md:col-span-2 bg-slate-900/70 border border-slate-800 rounded-xl p-5 flex flex-col h-[75vh]">
+      <h2 class="text-sm font-semibold uppercase tracking-wider text-slate-300 mb-3">2. Grounded Q&A with Citations</h2>
+      <div id="chatLog" class="flex-1 overflow-y-auto space-y-4 pr-2">
+        <div class="bg-slate-800/70 rounded-lg p-3.5 text-sm text-slate-300">
+          Upload a PDF, Markdown, or text file on the left, then ask any question. Answers are strictly grounded in your indexed chunks with cosine similarity citations.
+        </div>
+      </div>
+
+      <form id="chatForm" class="mt-4 flex gap-2">
+        <input id="questionInput" type="text" placeholder="Ask a question about your documents..."
+          class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-4 py-2.5 text-sm focus:outline-none focus:border-indigo-500" required />
+        <button type="submit" id="askBtn"
+          class="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-sm font-medium transition">
+          Ask
+        </button>
+      </form>
+    </section>
+  </main>
+
+  <script>
+    const docList = document.getElementById("docList");
+    const uploadStatus = document.getElementById("uploadStatus");
+    const chatLog = document.getElementById("chatLog");
+
+    async function loadDocs() {
+      const res = await fetch("/documents");
+      const docs = await res.json();
+      docList.innerHTML = docs.length
+        ? docs.map(d => `
+            <li class="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-lg px-3 py-2">
+              <div class="truncate pr-2">
+                <p class="text-slate-200 font-medium truncate">${d.filename}</p>
+                <p class="text-slate-500">${d.chunk_count} chunks</p>
+              </div>
+              <button onclick="deleteDoc(${d.id})" class="text-rose-400 hover:text-rose-300 text-xs">Delete</button>
+            </li>`).join("")
+        : `<li class="text-slate-500">No documents indexed yet.</li>`;
+    }
+
+    async function deleteDoc(id) {
+      await fetch(`/documents/${id}`, { method: "DELETE" });
+      loadDocs();
+    }
+
+    document.getElementById("uploadForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const file = document.getElementById("fileInput").files[0];
+      if (!file) return;
+      const btn = document.getElementById("uploadBtn");
+      btn.disabled = true;
+      uploadStatus.textContent = "Chunking & embedding via Gemini...";
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/ingest", { method: "POST", body: fd });
+      const data = await res.json();
+      uploadStatus.textContent = res.ok
+        ? `Indexed "${data.filename}" (${data.chunk_count} chunks).`
+        : `Error: ${data.detail}`;
+      btn.disabled = false;
+      e.target.reset();
+      loadDocs();
+    });
+
+    document.getElementById("chatForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const input = document.getElementById("questionInput");
+      const q = input.value.trim();
+      if (!q) return;
+      input.value = "";
+
+      chatLog.innerHTML += `<div class="bg-indigo-600/20 border border-indigo-500/30 rounded-lg p-3.5 text-sm ml-12">${q}</div>`;
+      const pendingId = "msg-" + Date.now();
+      chatLog.innerHTML += `<div id="${pendingId}" class="bg-slate-800/70 rounded-lg p-3.5 text-sm text-slate-400 mr-12">Searching pgvector & generating cited answer...</div>`;
+      chatLog.scrollTop = chatLog.scrollHeight;
+
+      const res = await fetch("/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: q, top_k: 4 })
+      });
+      const data = await res.json();
+      const sourcesHtml = (data.sources || []).map(s =>
+        `<div class="mt-1.5 text-xs bg-slate-950/90 border border-slate-800 rounded p-2 text-slate-400">
+          <span class="text-indigo-400 font-semibold">[Source ${s.source_id}]</span> ${s.filename} (chunk #${s.chunk_index} • sim: ${s.similarity})<br/>
+          <span class="italic text-slate-500">"${s.excerpt}"</span>
+        </div>`
+      ).join("");
+
+      document.getElementById(pendingId).outerHTML = `
+        <div class="bg-slate-800/80 border border-slate-700/60 rounded-lg p-4 text-sm mr-8 space-y-2">
+          <div class="whitespace-pre-line text-slate-100">${data.answer}</div>
+          ${sourcesHtml ? `<div class="pt-2 border-t border-slate-700/60">${sourcesHtml}</div>` : ""}
+        </div>`;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    });
+
+    loadDocs();
+  </script>
+</body>
+</html>
